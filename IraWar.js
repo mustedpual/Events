@@ -28,7 +28,7 @@
 //   * ensureTable() issues its two CREATE TABLE statements as two separate
 //     awaited Turso requests, not one batched pipeline.
 
-import { translateToId, TRANSLATE_WORST_CASE_MS } from "./scripts/translate.js";
+import { translateToId, TRANSLATE_WORST_CASE_MS } from "./utils/translate.js";
 
 // ---------------------------------------------------------------------------
 // Config
