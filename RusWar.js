@@ -1,6 +1,6 @@
 import { DOMParser } from "npm:linkedom";
 import puppeteer from "npm:puppeteer-core";
-import { translateToId } from "./scripts/translate.js";
+import { translateToId } from "./utils/translate.js";
 
 // ---------------------------------------------------------------------------
 // Configuration & Credentials
