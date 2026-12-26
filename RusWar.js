@@ -124,7 +124,10 @@ async function tursoPipeline(stmts) {
   if (!res.ok) {
     throw new Error(`Turso HTTP ${res.status}: ${await res.text()}`);
   }
-  return res.json();
+    const data = await res.json();
+  const bad = data.results.find((r) => r.type === "error");
+  if (bad) throw new Error("Turso SQL: " + bad.error.message);
+  return data;
 }
 
 async function ensureTable() {
