@@ -6,7 +6,6 @@ import { translateToId } from "./utils/translate.js";
 // translates new/changed incidentTypeName + otherDetails into Indonesian,
 // then upserts into Turso in safe chunks.
 // ---------------------------------------------------------------------------
-let fetchQueue = Promise.resolve();
 
 const Url = "https://sccd.royalnavy.mod.uk/api/ukmto/all";
 
@@ -229,32 +228,11 @@ async function saveToDb(incidents) {
 }
 
 export default async function handler() {
-  await fetchAndPopulate(Url, HeaderS, UkmtoData);
-}
-
-function fetchAndPopulate(url, headerS, constData) {
-  fetchQueue = fetchQueue.then(async () => {
-    try {
-      const response = await fetch(url, { method: "GET", headers: headerS });
-      if (!response.ok) {
-        throw new Error(`UKMTO HTTP ${response.status}`);
-      }
-
-      const raw = await response.json();
-      const mapped = Array.isArray(raw) ? raw.map(mapIncident) : [];
-
-      console.log(`Fetched ${mapped.length} UKMTO incidents.`);
-
-      // Persist (create table + smart check & translate + upsert)
-      await saveToDb(mapped);
-
-      constData.parent = mapped;
-      constData.temp = [...mapped];
-    } catch (error) {
-      console.error("UKMTO fetch failed:", error);
-    }
-  });
-  return fetchQueue;
+  const response = await fetch(Url, { headers: HeaderS });
+  if (!response.ok) throw new Error("UKMTO HTTP " + response.status);
+  const raw = await response.json();
+  if (!Array.isArray(raw)) throw new Error("UKMTO response is not a list");
+  await saveToDb(raw.map(mapIncident));
 }
 
 export { mapIncident, UkmtoData };
