@@ -1,1 +1,8 @@
-{ "name": "my-functions", "type": "module", "dependencies": {} }
+{
+  "name": "my-functions",
+  "type": "module",
+  "dependencies": {
+    "linkedom": "^0.18.0",
+    "puppeteer-core": "^24.0.0"
+  }
+}
