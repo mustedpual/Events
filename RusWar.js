@@ -1,5 +1,5 @@
-import { DOMParser } from "npm:linkedom";
-import puppeteer from "npm:puppeteer-core";
+import { DOMParser } from "linkedom";
+import puppeteer from "puppeteer-core";
 import { translateToId } from "./utils/translate.js";
 
 // ---------------------------------------------------------------------------
@@ -81,7 +81,7 @@ const ZENROWS_REQUEST_TIMEOUT = 20_000; // per-sublink ZenRows request timeout
 // constant so the generator reads clearly.
 const ZENROWS_SESSION_ID_MAX = 99_999;
 
-const START = Date.now();
+let START = Date.now();
 const elapsed = () => Date.now() - START;
 const timeLeft = () => RUN_BUDGET_MS - elapsed();
 
@@ -971,6 +971,7 @@ async function run() {
 // Cron entrypoint
 // ---------------------------------------------------------------------------
 export default async function () {
+  START = Date.now();
   if (!TURSO_URL || !TURSO_AUTH_TOKEN) {
     throw new Error("Missing TURSO_URL / TURSO_AUTH_TOKEN env vars");
   }
