@@ -28,9 +28,9 @@ jobs:
       - env:
           SCHEDULE: ${{ github.event.schedule }}
           MANUAL: ${{ inputs.job }}
-          ENDPOINT: ${{ secrets.APPWRITE_ENDPOINT }}
-          PROJECT: ${{ secrets.APPWRITE_PROJECT_ID }}
-          FUNCTION: ${{ secrets.APPWRITE_FUNCTION_ID }}
+          ENDPOINT: ${{ vars.APPWRITE_ENDPOINT }}
+          PROJECT: ${{ vars.APPWRITE_PROJECT_ID }}
+          FUNCTION: ${{ vars.APPWRITE_FUNCTION_ID }}
           KEY: ${{ secrets.APPWRITE_API_KEY }}
         run: |
           case "$SCHEDULE" in
