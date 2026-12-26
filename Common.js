@@ -102,29 +102,7 @@ async function fetchAndParseEvents() {
   const body = await res.json();
   let rawData = body.result;
 
-  let parsed;
-  try {
-    parsed = typeof rawData === "string" ? JSON.parse(rawData) : rawData;
-  } catch (e) {
-    console.warn(
-      "JSON parse failed (possibly truncated). Attempting safe recovery...",
-    );
-    try {
-      const lastValidIdx = rawData.lastIndexOf("}");
-      if (lastValidIdx > 0) {
-        const fixedJson = rawData.substring(0, lastValidIdx + 1) + "]}";
-        parsed = JSON.parse(fixedJson);
-      } else {
-        throw e;
-      }
-    } catch (innerErr) {
-      throw new Error(
-        `Failed to parse or repair Upstash payload: ${innerErr.message}`,
-      );
-    }
-  }
-
-  const features = Array.isArray(parsed?.features) ? parsed.features : [];
+  const parsed = typeof rawData === "string" ? JSON.parse(rawData) : rawData;
 
   return features.map((f) => {
     const p = f?.properties || {};
