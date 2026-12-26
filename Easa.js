@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------------------
 // EASA Conflict Zone Information Bulletins (CZIB) -> JSON -> Turso (Val Town)
 // ---------------------------------------------------------------------------
-import { DOMParser } from "npm:linkedom";
+import { DOMParser } from "linkedom";
 
 const MAIN_URL = "https://www.easa.europa.eu/en/domains/air-operations/czibs";
 
