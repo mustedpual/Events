@@ -63,7 +63,7 @@ const BROWSER_HEADERS: Record<string, string> = {
   "Priority": "u=0, i",
 };
 
-const RUN_BUDGET_MS = 50_000;
+const RUN_BUDGET_MS = 300_000;
 const HEADROOM_MS = 8_000;
 const FETCH_TIMEOUT_MS = 20_000;
 
@@ -71,7 +71,7 @@ const FETCH_TIMEOUT_MS = 20_000;
 // Not used as a caller-side deadline — translate.js enforces its own.
 const _PER_ITEM_WORST_CASE_MS = TRANSLATE_WORST_CASE_MS;
 
-const START = Date.now();
+let START = Date.now();
 const elapsed = () => Date.now() - START;
 const timeLeft = () => RUN_BUDGET_MS - elapsed();
 
@@ -553,6 +553,7 @@ async function run() {
 // Cron entrypoint (Val Town)
 // ---------------------------------------------------------------------------
 export default async function () {
+  START = Date.now();
   if (!TURSO_URL || !TURSO_AUTH_TOKEN) {
     throw new Error("Missing TURSO_URL / TURSO_AUTH_TOKEN env vars");
   }
