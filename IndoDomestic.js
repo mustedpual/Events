@@ -339,7 +339,7 @@ async function firecrawlSearch(env, query) {
   } catch {
     throw new Error(`Firecrawl non-JSON: ${text.slice(0, 300)}`);
   }
-  const raw = json.data || [];
+  const raw = json.data?.web || [];
   const usable = raw.filter((r) => isUsable(r.url));
   log("firecrawl", `got ${raw.length} item(s), usable ${usable.length}`);
   return usable;
