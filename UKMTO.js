@@ -1,4 +1,4 @@
-import { translateToId } from "./scripts/translate.js";
+import { translateToId } from "./utils/translate.js";
 // ---------------------------------------------------------------------------
 // UKMTO incident feed -> Indonesian-translated events -> Turso.
 // Fetches https://sccd.royalnavy.mod.uk/api/ukmto/all (array of incidents),
