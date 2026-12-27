@@ -2,13 +2,19 @@
 //
 // Entry point for the `events` Cloudflare Worker.
 //
-// Two handlers:
-//   * scheduled() — fires on every Cloudflare Cron Trigger. Routes to the
-//     correct job based on controller.cron (must match wrangler.jsonc
-//     triggers.crons byte-for-byte).
-//   * fetch()     — manual trigger via POST /trigger?job=<NAME>, gated by
-//     the TRIGGER_SECRET bearer token. Used when you want to run a job on
-//     demand (replaces the old GitHub Actions workflow_dispatch button).
+// Cloudflare cron config: a single "* * * * *" trigger (fires every minute).
+// The scheduled() handler below checks the current UTC time and dispatches
+// whichever job is due at that minute. This keeps us at 1 cron trigger —
+// under the Workers Free plan's 5-trigger cap — while still running all 7
+// jobs on their original schedules.
+//
+// All schedules are in UTC. The original WIB → UTC conversions still hold:
+//   WIB 00:15 = UTC 17:15 (previous day)
+//   WIB 03:15 = UTC 20:15 (previous day)
+//   WIB 12:15 = UTC 05:15
+//   WIB 15:15 = UTC 08:15
+//   WIB 18:15 = UTC 11:15
+//   WIB 21:15 = UTC 14:15
 
 import type { Env } from "./env.d";
 
@@ -21,44 +27,13 @@ import { runRusWar } from "./jobs/rus-war";
 import { runUKMTO } from "./jobs/ukmto";
 
 // ---------------------------------------------------------------------------
-// Shared job function signature — every job module exports a function of
-// this shape. Env is threaded in from the handler; nothing reads env from
-// module scope.
+// Shared job signature
 // ---------------------------------------------------------------------------
 type JobFn = (env: Env) => Promise<void>;
 
 // ---------------------------------------------------------------------------
-// CRON_MAP — controller.cron string → job function.
-//
-// The keys MUST be byte-identical to the entries in wrangler.jsonc
-// `triggers.crons`. If they don't match, the job silently won't run — the
-// handler logs "Unrecognized cron" instead.
-//
-// Order here matches wrangler.jsonc for easy eyeballing:
-//   "0 0 1 * *"    Common       — day 1, 00:00 UTC
-//   "15 17 * * *"  IraWar       — 00:15 WIB (previous day UTC)
-//   "15 20 * * *"  Easa         — 03:15 WIB (previous day UTC)
-//   "15 5 * * *"   RusWar       — 12:15 WIB
-//   "15 8 * * *"   UKMTO        — 15:15 WIB
-//   "15 11 * * *"  IndoDomestic — 18:15 WIB
-//   "15 14 * * *"  IndoGlobal   — 21:15 WIB
-// ---------------------------------------------------------------------------
-const CRON_MAP: Record<string, JobFn> = {
-  "0 0 1 * *":   runCommon,
-  "15 17 * * *": runIraWar,
-  "15 20 * * *": runEasa,
-  "15 5 * * *":  runRusWar,
-  "15 8 * * *":  runUKMTO,
-  "15 11 * * *": runIndoDomestic,
-  "15 14 * * *": runIndoGlobal,
-};
-
-// ---------------------------------------------------------------------------
-// JOB_MAP — case-sensitive job name → job function.
-//
-// Used by the /trigger HTTP endpoint. Names match the historical names from
-// the old GitHub Actions workflow_dispatch dropdown so the same names work
-// in curl calls and in any future tooling.
+// JOB_MAP — job name → function. Used by both the scheduled() dispatcher
+// and the /trigger HTTP endpoint.
 // ---------------------------------------------------------------------------
 const JOB_MAP: Record<string, JobFn> = {
   Common:       runCommon,
@@ -71,14 +46,36 @@ const JOB_MAP: Record<string, JobFn> = {
 };
 
 // ---------------------------------------------------------------------------
-// scheduled() — Cloudflare Cron Trigger entry point.
+// JOB_SCHEDULES — when each job should run (UTC).
 //
-// controller.cron is the exact string from wrangler.jsonc that fired. We
-// look it up in CRON_MAP and hand off to the matching job. ctx.waitUntil
-// lets the job finish after the response (there isn't one) is returned —
-// the cron invocation is "done" from Cloudflare's perspective as soon as we
-// return, but waitUntil ensures the runtime keeps the isolate alive until
-// the promise settles.
+// hour + minute are required. `day` is optional:
+//   undefined = every day
+//   1         = 1st of the month (used for Common)
+//
+// A job fires when the tick's UTC clock matches ALL specified fields.
+// ---------------------------------------------------------------------------
+interface Schedule {
+  hour: number;
+  minute: number;
+  day?: number;
+}
+
+const JOB_SCHEDULES: Record<string, Schedule> = {
+  Common:       { hour: 0,  minute: 0,  day: 1 },  // day 1, 00:00 UTC
+  IraWar:       { hour: 17, minute: 15 },          // 00:15 WIB (prev day UTC)
+  Easa:         { hour: 20, minute: 15 },          // 03:15 WIB (prev day UTC)
+  RusWar:       { hour: 5,  minute: 15 },          // 12:15 WIB
+  UKMTO:        { hour: 8,  minute: 15 },          // 15:15 WIB
+  IndoDomestic: { hour: 11, minute: 15 },          // 18:15 WIB
+  IndoGlobal:   { hour: 14, minute: 15 },          // 21:15 WIB
+};
+
+// ---------------------------------------------------------------------------
+// scheduled() — fires every minute. Checks which job (if any) is due at the
+// current UTC time and runs it.
+//
+// Any job with a matching hour+minute (and day, if specified) is dispatched
+// via ctx.waitUntil so it keeps running after this handler returns.
 // ---------------------------------------------------------------------------
 export default {
   async scheduled(
@@ -86,63 +83,60 @@ export default {
     env: Env,
     ctx: ExecutionContext
   ): Promise<void> {
-    const handler = CRON_MAP[controller.cron];
+    // Use the tick's scheduled time, not Date.now() — Cloudflare gives us
+    // the exact cron tick timestamp, which is more precise than "now" (the
+    // invocation may run a few ms after the tick).
+    const tickTime = new Date(controller.scheduledTime);
+    const utcHour = tickTime.getUTCHours();
+    const utcMinute = tickTime.getUTCMinutes();
+    const utcDay = tickTime.getUTCDate();
 
-    if (!handler) {
-      // The cron fired but we have no job mapped to it. Most likely cause:
-      // wrangler.jsonc has a cron that isn't listed in CRON_MAP above.
-      // Check both sides are byte-identical (including any extra spaces).
-      console.warn(`[cron] Unrecognized cron trigger: "${controller.cron}"`);
+    const matched: string[] = [];
+
+    for (const [jobName, sched] of Object.entries(JOB_SCHEDULES)) {
+      const dayMatch = sched.day === undefined || sched.day === utcDay;
+      if (
+        utcHour === sched.hour &&
+        utcMinute === sched.minute &&
+        dayMatch
+      ) {
+        const handler = JOB_MAP[jobName];
+        if (handler) {
+          matched.push(jobName);
+          console.log(
+            `[tick] ${tickTime.toISOString()} → running ${jobName}`
+          );
+          ctx.waitUntil(handler(env));
+        }
+      }
+    }
+
+    if (matched.length === 0) {
+      // Fast-path idle tick — nothing to do. Kept silent to avoid 1,440
+      // log lines/day. If you want to confirm the ticks are arriving at all,
+      // temporarily uncomment the line below for a few minutes.
+      // console.log(`[tick] idle at ${tickTime.toISOString()}`);
       return;
     }
 
-    console.log(
-      `[cron] "${controller.cron}" fired at ${new Date(
-        controller.scheduledTime
-      ).toISOString()}`
-    );
-
-    // waitUntil so the job keeps running after this handler returns. If the
-    // job throws, waitUntil surfaces the rejection in the Workers log
-    // (visible via `wrangler tail`) — it does NOT crash the invocation.
-    ctx.waitUntil(handler(env));
+    console.log(`[tick] dispatched ${matched.length} job(s): ${matched.join(", ")}`);
   },
 
   // -------------------------------------------------------------------------
-  // fetch() — manual trigger via HTTP.
-  //
-  //   POST /trigger?job=<NAME>
-  //   Authorization: Bearer <TRIGGER_SECRET>
-  //
-  // Returns:
-  //   200 { ok: true, job }            — job ran and resolved
-  //   400 { error: "Unknown job: ..." } — bad job name
-  //   401 "Unauthorized"                — missing/bad bearer token
-  //   404 "Not found"                   — wrong path or method
-  //   500 { ok: false, error: "..." }   — job threw
-  //
-  // Note: the job's own console.log output still goes to Workers logs, not
-  // the HTTP response body. Use `wrangler tail` in parallel to see the full
-  // pipeline output.
+  // fetch() — manual trigger, unchanged from previous version.
   // -------------------------------------------------------------------------
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
 
-    // Only POST /trigger is handled. Everything else is a 404 — this Worker
-    // has no other HTTP surface, so we keep it strict.
     if (request.method !== "POST" || url.pathname !== "/trigger") {
       return new Response("Not found", { status: 404 });
     }
 
-    // Bearer auth check. Constant-time comparison isn't strictly necessary
-    // here (this is not a user-facing login endpoint and TRIGGER_SECRET is
-    // long and random), but the equality check is cheap.
     const auth = request.headers.get("Authorization");
     if (auth !== `Bearer ${env.TRIGGER_SECRET}`) {
       return new Response("Unauthorized", { status: 401 });
     }
 
-    // ?job= must match a key in JOB_MAP exactly (case-sensitive).
     const job = url.searchParams.get("job");
     if (!job || !JOB_MAP[job]) {
       return Response.json(
@@ -154,10 +148,6 @@ export default {
       );
     }
 
-    // Run the job. Errors are caught and surfaced in the response body so
-    // the curl caller sees what went wrong without needing to tail logs.
-    // The job's own logs (console.log/warn/error) still go to Workers log
-    // stream regardless.
     try {
       console.log(`[trigger] manual run: ${job}`);
       await JOB_MAP[job](env);
