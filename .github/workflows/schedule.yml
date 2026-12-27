@@ -1,51 +1,57 @@
-name: Run Appwrite jobs
+name: Deploy & Trigger Scheduled Jobs Worker
+
 on:
-  schedule:
-    - cron: "0 0 1 * *"       # Common: day 1, 00:00 UTC
-    - cron: "15 0 * * *"      # IraWar: 00:15 WIB
-      timezone: "Asia/Jakarta"
-    - cron: "15 3 * * *"      # Easa: 03:15 WIB
-      timezone: "Asia/Jakarta"
-    - cron: "15 12 * * *"     # RusWar: 12:15 WIB
-      timezone: "Asia/Jakarta"
-    - cron: "15 15 * * *"     # UKMTO: 15:15 WIB
-      timezone: "Asia/Jakarta"
-    - cron: "15 18 * * *"     # IndoDomestic: 18:15 WIB
-      timezone: "Asia/Jakarta"
-    - cron: "15 21 * * *"     # IndoGlobal: 21:15 WIB
-      timezone: "Asia/Jakarta"
+  # Deploy the Worker whenever its code or config changes
+  push:
+    branches: [main]
+    paths:
+      - 'workers/scheduled-jobs/**'
+      - '.github/workflows/schedule.yml'
+
+  # Manual job trigger (replaces your old workflow_dispatch)
   workflow_dispatch:
     inputs:
       job:
         description: Job to run
         type: choice
+        required: true
         default: UKMTO
-        options: [UKMTO, Easa, IraWar, RusWar, IndoDomestic, IndoGlobal, Common]
+        options:
+          - Common
+          - IraWar
+          - Easa
+          - RusWar
+          - UKMTO
+          - IndoDomestic
+          - IndoGlobal
+
 jobs:
-  trigger:
+  deploy:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
-      - env:
-          SCHEDULE: ${{ github.event.schedule }}
-          MANUAL: ${{ inputs.job }}
-          ENDPOINT: ${{ vars.APPWRITE_ENDPOINT }}
-          PROJECT: ${{ vars.APPWRITE_PROJECT_ID }}
-          FUNCTION: ${{ vars.APPWRITE_FUNCTION_ID }}
-          KEY: ${{ secrets.APPWRITE_API_KEY }}
+      - uses: actions/checkout@v4
+
+      - uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          workingDirectory: 'workers/scheduled-jobs'
+          command: deploy
+          # Optional: pass secret on deploy (or set it once via `wrangler secret put`)
+          # secrets: |
+          #   TRIGGER_SECRET=${{ secrets.TRIGGER_SECRET }}
+
+  trigger:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger Cloudflare Worker job
+        env:
+          WORKER_URL: ${{ vars.WORKER_TRIGGER_URL }}   # e.g. https://scheduled-jobs-worker.YOURNAME.workers.dev
+          TRIGGER_SECRET: ${{ secrets.TRIGGER_SECRET }}
+          JOB: ${{ inputs.job }}
         run: |
-          case "$SCHEDULE" in
-            "0 0 1 * *")   JOB=Common ;;
-            "15 0 * * *")  JOB=IraWar ;;
-            "15 3 * * *")  JOB=Easa ;;
-            "15 12 * * *") JOB=RusWar ;;
-            "15 15 * * *") JOB=UKMTO ;;
-            "15 18 * * *") JOB=IndoDomestic ;;
-            "15 21 * * *") JOB=IndoGlobal ;;
-            *)             JOB="$MANUAL" ;;
-          esac
-          echo "Running $JOB"
-          curl --fail-with-body -X POST "$ENDPOINT/functions/$FUNCTION/executions" \
-            -H "Content-Type: application/json" \
-            -H "X-Appwrite-Project: $PROJECT" \
-            -H "X-Appwrite-Key: $KEY" \
-            -d "{\"async\": true, \"path\": \"/?job=$JOB\"}"
+          echo "Triggering job: $JOB"
+          curl --fail-with-body -X POST \
+            "$WORKER_URL/trigger?job=$JOB" \
+            -H "Authorization: Bearer $TRIGGER_SECRET"
