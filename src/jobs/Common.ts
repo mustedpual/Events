@@ -1,25 +1,40 @@
+import type { Env } from "../env.d";
+
 // ---------------------------------------------------------------------------
-// Upstash Redis GeoJSON -> Turso (Table: commonevents)
-// Column updated to use 'reference' (singular) to avoid SQL reserved words.
+// Types
 // ---------------------------------------------------------------------------
+type TypedValue =
+  | { type: "null"; value: null }
+  | { type: "integer"; value: number }
+  | { type: "float"; value: number }
+  | { type: "text"; value: string };
 
-const UPSTASH_URL =
-  Deno.env.get("UPSTASH_RUN_URL");
-const UPSTASH_BASE = Deno.env.get("UPSTASH_BASE_URL");
-const UPSTASH_AUTH = Deno.env.get("UPSTASH_AUTH");
+type PipelineStmt = { sql: string; args?: TypedValue[] };
 
-const TURSO_BASE = (Deno.env.get("TURSO_URL") || "").replace(/\/+$/, "");
-const TURSO_AUTH_TOKEN = Deno.env.get("TURSO_AUTH_TOKEN");
-
-if (!TURSO_BASE || !TURSO_AUTH_TOKEN) {
-  throw new Error("Missing TURSO_URL / TURSO_AUTH_TOKEN env vars");
+interface EventRecord {
+  id: string;
+  title: string;
+  crime: string;
+  date: string;
+  location: string;
+  paragraph: string;
+  thumbnail: string | null;
+  latitude: number | null;
+  longitude: number | null;
+  channel: string | null;
+  reference: string | null;
 }
 
-function clean(s) {
-  return (s || "").replace(/\s+/g, " ").trim();
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+function clean(s: unknown): string {
+  return String(s ?? "")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
-function hashId(title, date, location) {
+function hashId(title: unknown, date: unknown, location: unknown): string {
   const s = `${title || ""}|${date || ""}|${location || ""}`;
   let h = 0;
   for (let i = 0; i < s.length; i++) {
@@ -28,7 +43,7 @@ function hashId(title, date, location) {
   return (h >>> 0).toString(36);
 }
 
-function typedArg(value) {
+function typedArg(value: unknown): TypedValue {
   if (value === null || value === undefined) {
     return { type: "null", value: null };
   }
@@ -38,14 +53,18 @@ function typedArg(value) {
   return { type: "text", value: String(value) };
 }
 
-function typedFloat(value) {
+function typedFloat(value: unknown): TypedValue {
   if (value === null || value === undefined || Number.isNaN(Number(value))) {
     return { type: "null", value: null };
   }
   return { type: "float", value: Number(value) };
 }
 
-async function tursoPipeline(stmts) {
+// ---------------------------------------------------------------------------
+// Turso pipeline (now takes env)
+// ---------------------------------------------------------------------------
+async function tursoPipeline(env: Env, stmts: PipelineStmt[]): Promise<unknown> {
+  const base = env.TURSO_URL.replace(/\/+$/, "");
   const requests = [
     ...stmts.map(({ sql, args }) => ({
       type: "execute",
@@ -54,10 +73,10 @@ async function tursoPipeline(stmts) {
     { type: "close" },
   ];
 
-  const res = await fetch(`${TURSO_BASE}/v2/pipeline`, {
+  const res = await fetch(`${base}/v2/pipeline`, {
     method: "POST",
     headers: {
-      Authorization: `Bearer ${TURSO_AUTH_TOKEN}`,
+      Authorization: `Bearer ${env.TURSO_AUTH_TOKEN}`,
       "Content-Type": "application/json",
     },
     body: JSON.stringify({ requests }),
@@ -68,19 +87,24 @@ async function tursoPipeline(stmts) {
     throw new Error(`Turso HTTP ${res.status}: ${errText}`);
   }
 
-  const data = await res.json();
+  const data = (await res.json()) as {
+    results?: Array<{ type: string; error?: string }>;
+  };
 
-  // Statement-level failures must abort the run — otherwise a partial/failed
-  // Turso write could still trigger the Upstash clear.
+  // Abort on any statement-level failure so we don't clear Upstash after a
+  // partial write.
   if (data && Array.isArray(data.results)) {
     const errs = data.results
-      .map((result, idx) => (result.type === "error" ? { idx, result } : null))
-      .filter(Boolean);
+      .map((result, idx) =>
+        result.type === "error" ? { idx, result } : null
+      )
+      .filter((x): x is { idx: number; result: { error?: string } } => x !== null);
+
     if (errs.length > 0) {
       throw new Error(
         `Turso statement error(s): ${errs
           .map(({ idx, result }) => `[${idx}] ${result.error}`)
-          .join("; ")}`,
+          .join("; ")}`
       );
     }
   }
@@ -89,23 +113,26 @@ async function tursoPipeline(stmts) {
 }
 
 // ---------------------------------------------------------------------------
-// Fetch, Clean, and Handle Malformed/Truncated JSON Gracefully
+// Fetch + parse from Upstash
 // ---------------------------------------------------------------------------
-async function fetchAndParseEvents() {
-  const res = await fetch(UPSTASH_URL, {
-    headers: { Authorization: UPSTASH_AUTH },
+async function fetchAndParseEvents(env: Env): Promise<EventRecord[]> {
+  const res = await fetch(env.UPSTASH_RUN_URL, {
+    headers: { Authorization: env.UPSTASH_AUTH },
   });
   if (!res.ok) {
     throw new Error(`Upstash HTTP ${res.status}: ${await res.text()}`);
   }
 
-  const body = await res.json();
-  let rawData = body.result;
+  const body = (await res.json()) as { result: unknown };
+  const rawData = body.result;
+  const parsed: any = typeof rawData === "string" ? JSON.parse(rawData) : rawData;
 
-  const parsed = typeof rawData === "string" ? JSON.parse(rawData) : rawData;
+  // ⚠️ Original code referenced undefined `features`. GeoJSON FeatureCollection
+  //    lives at `parsed.features`.
+  const features: any[] = Array.isArray(parsed?.features) ? parsed.features : [];
 
   return features.map((f) => {
-    const p = f?.properties || {};
+    const p = f?.properties ?? {};
     const coords = Array.isArray(f?.geometry?.coordinates)
       ? f.geometry.coordinates
       : [null, null];
@@ -121,8 +148,8 @@ async function fetchAndParseEvents() {
       location: clean(p.location),
       paragraph: clean(p.paragraph),
       thumbnail: p.thumbnail || null,
-      latitude: !isNaN(lat) ? lat : null,
-      longitude: !isNaN(lng) ? lng : null,
+      latitude: !Number.isNaN(lat as number) ? (lat as number) : null,
+      longitude: !Number.isNaN(lng as number) ? (lng as number) : null,
       channel: p.channel ? JSON.stringify(p.channel) : null,
       reference: p.references ? JSON.stringify(p.references) : null,
     };
@@ -132,10 +159,9 @@ async function fetchAndParseEvents() {
 // ---------------------------------------------------------------------------
 // Save records to Turso
 // ---------------------------------------------------------------------------
-async function saveToDb(records) {
-  // 1. Create table using 'reference' column name
+async function saveToDb(env: Env, records: EventRecord[]): Promise<void> {
   console.log("Ensuring table 'commonevents' exists...");
-  await tursoPipeline([
+  await tursoPipeline(env, [
     {
       sql: `CREATE TABLE IF NOT EXISTS commonevents (
         id TEXT PRIMARY KEY,
@@ -154,11 +180,10 @@ async function saveToDb(records) {
     },
   ]);
 
-  // 2. Prepare insert statements using 'reference'
   const now = new Date().toISOString();
-  const insertStmts = records.map((r) => ({
-    sql: `INSERT OR REPLACE INTO commonevents 
-          (id, title, crime, date, location, paragraph, thumbnail, latitude, longitude, channel, reference, synced_at) 
+  const insertStmts: PipelineStmt[] = records.map((r) => ({
+    sql: `INSERT OR REPLACE INTO commonevents
+          (id, title, crime, date, location, paragraph, thumbnail, latitude, longitude, channel, reference, synced_at)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     args: [
       typedArg(r.id),
@@ -176,24 +201,22 @@ async function saveToDb(records) {
     ],
   }));
 
-  // 3. Execute inserts in batches of 10
   console.log(`Inserting ${insertStmts.length} records into Turso...`);
   const BATCH_SIZE = 10;
   for (let i = 0; i < insertStmts.length; i += BATCH_SIZE) {
-    const batch = insertStmts.slice(i, i + BATCH_SIZE);
-    await tursoPipeline(batch);
+    await tursoPipeline(env, insertStmts.slice(i, i + BATCH_SIZE));
   }
 }
 
 // ---------------------------------------------------------------------------
-// Empty the Upstash mapEvent features after a successful Turso sync.
-// Sets features to [] (keeps the rest of the document intact).
+// Clear Upstash mapEvent.features after a successful Turso write
 // ---------------------------------------------------------------------------
-async function clearUpstash() {
-  const res = await fetch(`${UPSTASH_BASE}/json.set/mapEvent/$.features`, {
+async function clearUpstash(env: Env): Promise<void> {
+  const base = env.UPSTASH_BASE_URL.replace(/\/+$/, "");
+  const res = await fetch(`${base}/json.set/mapEvent/$.features`, {
     method: "POST",
     headers: {
-      Authorization: UPSTASH_AUTH,
+      Authorization: env.UPSTASH_AUTH,
       "Content-Type": "application/json",
     },
     body: JSON.stringify([]),
@@ -201,24 +224,25 @@ async function clearUpstash() {
   if (!res.ok) {
     throw new Error(`Upstash SET HTTP ${res.status}: ${await res.text()}`);
   }
-  return res.json();
+  await res.json();
 }
 
 // ---------------------------------------------------------------------------
-// Main Entry Point
+// Public entry — called by src/index.ts (both via cron and /trigger)
 // ---------------------------------------------------------------------------
-export default async function handler() {
-  const records = await fetchAndParseEvents();
-  console.log(`Successfully parsed ${records.length} event(s) from Upstash.`);
+export async function runCommon(env: Env): Promise<void> {
+  // Env validation moved out of module top-level (Workers env isn't available
+  // at module load time — it's only passed to handlers).
+  if (!env.TURSO_URL || !env.TURSO_AUTH_TOKEN) {
+    throw new Error("Missing TURSO_URL / TURSO_AUTH_TOKEN env vars");
+  }
 
-  await saveToDb(records);
-  console.log(
-    `Successfully synced ${records.length} record(s) to Turso (table: commonevents).`,
-  );
+  const records = await fetchAndParseEvents(env);
+  console.log(`Parsed ${records.length} event(s) from Upstash.`);
 
-  // Only clear the Upstash source if the Turso write succeeded above.
-  await clearUpstash();
+  await saveToDb(env, records);
+  console.log(`Synced ${records.length} record(s) to Turso (table: commonevents).`);
+
+  await clearUpstash(env);
   console.log("Cleared mapEvent from Upstash.");
-
-  return { success: true, total: records.length };
 }
