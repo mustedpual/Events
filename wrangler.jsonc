@@ -1,21 +1,118 @@
 {
+  // Schema for editor autocomplete. Points at the local wrangler install —
+  // requires `npm install` first.
   "$schema": "node_modules/wrangler/config-schema.json",
+
+  // Worker identifier. Must match the "Project name" in Cloudflare Workers
+  // Builds, and any `wrangler tail events` / `wrangler secret put` calls
+  // resolve against this name.
   "name": "events",
+
+  // Entry point — default export with scheduled() + fetch() handlers.
   "main": "src/index.ts",
-  "compatibility_date": "2025-12-06",
+
+  // Compatibility date — locks the Workers runtime behavior to this API
+  // snapshot. Bump deliberately, not automatically; newer dates can change
+  // subtle things (fetch behavior, Response.json(), etc.). If you redeploy
+  // after bumping, test the /trigger endpoint first.
+  "compatibility_date": "2026-01-01",
+
+  // nodejs_compat: required for linkedom's Node polyfill imports (e.g.
+  // "node:buffer"). Without this flag the Worker crashes at bundle time
+  // with "Cannot find module 'node:...'" when easa.ts or rus-war.ts loads.
+  "compatibility_flags": ["nodejs_compat"],
+
+  // Expose the Worker on https://events.<your-subdomain>.workers.dev.
+  // Needed for the manual /trigger endpoint. If you later add a custom
+  // domain or route, you can set this to false — but check the /trigger
+  // calls before disabling it.
   "workers_dev": true,
+
+  // Cloudflare observability — sends logs to the dashboard's Workers Logs
+  // viewer. Free, no config needed beyond this toggle.
   "observability": {
-    "enabled": true
+    "enabled": true,
+    "head_sampling_rate": 1
   },
+
+  // Cron Triggers — ALL TIMES IN UTC. Cloudflare ignores any TZ suffix and
+  // doesn't accept a timezone field (unlike GitHub Actions' schedule).
+  //
+  // The string in each entry MUST be byte-identical to the matching key in
+  // CRON_MAP inside src/index.ts. If they don't match, the cron fires but
+  // the job silently doesn't run — the only signal is a "Unrecognized cron"
+  // warning in wrangler tail. Update both files in the same commit when
+  // adding or changing a schedule.
+  //
+  // WIB = UTC+7. Conversion notes:
+  //   WIB 00:15 = UTC 17:15 (previous day)
+  //   WIB 03:15 = UTC 20:15 (previous day)
+  //   WIB 12:15 = UTC 05:15
+  //   WIB 15:15 = UTC 08:15
+  //   WIB 18:15 = UTC 11:15
+  //   WIB 21:15 = UTC 14:15
+  //
+  // Free plan caps at 5 cron triggers per account; this Worker uses 7.
+  // You need Workers Paid ($5/mo) for all 7 to register. If you're on Free,
+  // only the first 5 entries below will take effect and the last 2 will be
+  // silently dropped (no error, no warning — just no runs).
   "triggers": {
     "crons": [
-      "0 0 1 * *",    // Common       — day 1, 00:00 UTC
-      "15 17 * * *",  // IraWar       — 00:15 WIB (prev day UTC)
-      "15 20 * * *",  // Easa         — 03:15 WIB (prev day UTC)
+      "0 0 1 * *",    // Common       — day 1, 00:00 UTC (monthly)
+      "15 17 * * *",  // IraWar       — 00:15 WIB (prev UTC day)
+      "15 20 * * *",  // Easa         — 03:15 WIB (prev UTC day)
       "15 5 * * *",   // RusWar       — 12:15 WIB
       "15 8 * * *",   // UKMTO        — 15:15 WIB
       "15 11 * * *",  // IndoDomestic — 18:15 WIB
       "15 14 * * *"   // IndoGlobal   — 21:15 WIB
     ]
   }
+
+  // ---------------------------------------------------------------------------
+  // Optional blocks — uncomment if needed. Left commented so the base config
+  // stays clean and easy to scan.
+  // ---------------------------------------------------------------------------
+
+  // Manual route overrides — use this if you want a custom domain instead of
+  // the *.workers.dev URL, or want the Worker to answer on a specific path
+  // on an existing zone. Example:
+  //
+  // "routes": [
+  //   { "pattern": "events.yourdomain.com", "custom_domain": true }
+  // ]
+  //
+  // or, for a path on an existing zone:
+  //
+  // "routes": [
+  //   { "pattern": "yourdomain.com/api/events/*", "zone_name": "yourdomain.com" }
+  // ]
+
+  // Non-secret environment variables. Anything that isn't a credential and
+  // is safe to commit belongs here (rather than as a secret). Example:
+  //
+  // "vars": {
+  //   "LOG_LEVEL": "info",
+  //   "ENVIRONMENT": "production"
+  // }
+  //
+  // NOTE: none of the current 13 env vars qualify — all are credentials or
+  // endpoints we keep out of git. They live as secrets (wrangler secret put)
+  // instead. This block is left as documentation for future additions.
+
+  // Placement hint — Workers runs in the POP closest to the request.
+  // "smart" lets Cloudflare pick based on latency from the cron scheduler.
+  // Uncomment if you want cron runs to happen from a specific region. Most
+  // setups don't need this; leaving it commented preserves default behavior.
+  //
+  // "placement": {
+  //   "mode": "smart"
+  // }
+
+  // R2 / KV / D1 bindings would go here. None used in this Worker — all DB
+  // access is via HTTP to Turso and Upstash, so no bindings are needed.
+  // Example shape if you ever add one:
+  //
+  // "kv_namespaces": [
+  //   { "binding": "EVENT_CACHE", "id": "xxxx" }
+  // ]
 }
