@@ -1,16 +1,16 @@
+import type { Env } from "../env.d";
+
 // ---------------------------------------------------------------------------
 // GLOBAL producer — Indonesia
-// Fix: Groq TPM 413 handled by char-budgeted corpus + retry on overflow
+// Firecrawl v2 (v1 has reached end of service)
 // ---------------------------------------------------------------------------
 
 const SIGNIFICANCE_QUERY = "Indonesia diplomatik";
 const DAILY_SCRAPE_BUDGET = 14;
 const DEFAULT_LOCATION = "Jakarta";
 const JAKARTA_FALLBACK = { lat: -6.2088, lng: 106.8456 };
-const CRIME_ENUM = ["Pencurian", "Pembunuhan", "Aktivitas Illegal", "Info"];
+const CRIME_ENUM = ["Pencurian", "Pembunuhan", "Aktivitas Illegal", "Info"] as const;
 
-// Groq on-demand tier: 8000 TPM. Leave room for system prompt + response.
-// Safe budgets (chars ≈ tokens × 4 for Indonesian/English mix).
 const PER_DOC_CHARS = 1800;
 const TOTAL_CHARS = 10000;
 const MIN_TOTAL_CHARS = 3000;
@@ -39,7 +39,7 @@ const SOCIAL_BLOCKLIST = [
   "snapchat.com",
 ];
 
-const LOCAL_COORDS = {
+const LOCAL_COORDS: Record<string, [number, number]> = {
   "jakarta": [-6.2088, 106.8456],
   "surabaya": [-7.2575, 112.7521],
   "bandung": [-6.9175, 107.6191],
@@ -81,68 +81,115 @@ const LOCAL_COORDS = {
 };
 
 // ---------------------------------------------------------------------------
-function log(tag, msg) {
-  console.log(`[${tag}] ${msg}`);
-}
-function warn(tag, msg) {
-  console.warn(`[${tag}] ${msg}`);
-}
-function clean(s) {
-  return String(s ?? "").replace(/\s+/g, " ").trim();
+// Types
+// ---------------------------------------------------------------------------
+interface GroqError extends Error {
+  status?: number;
+  body?: string;
 }
 
-function todayDDMMYYYY() {
+interface FirecrawlResult {
+  url: string;
+  title?: string;
+  description?: string;
+}
+
+interface ScrapedDoc {
+  url: string;
+  markdown: string;
+}
+
+interface Feature {
+  type: "Feature";
+  properties: {
+    crime: string;
+    title: string;
+    thumbnail: string;
+    date: string;
+    location: string;
+    paragraph: string;
+    channel: unknown[];
+    references: RefObject[];
+  };
+  geometry: { type: "Point"; coordinates: [number, number] };
+}
+
+interface RefObject {
+  url: string;
+  icon_url: string;
+}
+
+interface ExtractedFields {
+  title: string;
+  crime: string;
+  location: string;
+  paragraph: string;
+  references: RefObject[];
+}
+
+// ---------------------------------------------------------------------------
+// Utilities
+// ---------------------------------------------------------------------------
+function log(tag: string, msg: string): void {
+  console.log(`[${tag}] ${msg}`);
+}
+function warn(tag: string, msg: string): void {
+  console.warn(`[${tag}] ${msg}`);
+}
+function clean(s: unknown): string {
+  return String(s ?? "").replace(/\s+/g, " ").trim();
+}
+function todayDDMMYYYY(): string {
   const d = new Date();
   return `${String(d.getUTCDate()).padStart(2, "0")}-${
     String(d.getUTCMonth() + 1).padStart(2, "0")
   }-${d.getUTCFullYear()}`;
 }
-
-function isBlocked(url) {
-  const u = String(url);
-  return BLOCKLIST.some((b) => u.includes(b));
-}
-function isSocial(url) {
-  const u = String(url).toLowerCase();
-  return SOCIAL_BLOCKLIST.some((b) => u.includes(b));
-}
-function isUsable(url) {
-  return !isBlocked(url) && !isSocial(url);
-}
-
-function sleep(ms) {
+function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-function toRefObject(entry) {
+function isBlocked(url: string): boolean {
+  return BLOCKLIST.some((b) => String(url).includes(b));
+}
+function isSocial(url: string): boolean {
+  const u = String(url).toLowerCase();
+  return SOCIAL_BLOCKLIST.some((b) => u.includes(b));
+}
+function isUsable(url: string): boolean {
+  return !isBlocked(url) && !isSocial(url);
+}
+
+function toRefObject(entry: unknown): RefObject | null {
   if (!entry) return null;
   if (typeof entry === "string") return { url: entry, icon_url: "" };
-  if (typeof entry === "object" && typeof entry.url === "string") {
-    return { url: entry.url, icon_url: "" };
+  if (
+    typeof entry === "object" &&
+    entry !== null &&
+    typeof (entry as { url?: unknown }).url === "string"
+  ) {
+    return { url: (entry as { url: string }).url, icon_url: "" };
   }
   return null;
 }
 
-function normalizeRefs(list) {
+function normalizeRefs(list: unknown): RefObject[] {
   return (Array.isArray(list) ? list : [])
     .map(toRefObject)
-    .filter((r) => r && r.url && isUsable(r.url));
+    .filter(
+      (r): r is RefObject => r !== null && r.url !== "" && isUsable(r.url)
+    );
 }
 
 // ---------------------------------------------------------------------------
-function getEnv() {
-  const env = {
-    FIRECRAWL_KEY: Deno.env.get("FIRECRAWL_API_KEY"),
-    GROQ_KEY: Deno.env.get("GROQ_API_KEY"),
-    UPSTASH_BASE: Deno.env.get("UPSTASH_BASE_URL"),
-    UPSTASH_AUTH: Deno.env.get("UPSTASH_AUTH"),
-  };
-  const missing = Object.entries(env).filter(([, v]) => !v).map(([k]) => k);
-  return { env, missing };
-}
-
-async function upstashCmd(env, path, body) {
-  const res = await fetch(`${env.UPSTASH_BASE}${path}`, {
+// Upstash
+// ---------------------------------------------------------------------------
+async function upstashCmd(
+  env: Env,
+  path: string,
+  body?: unknown
+): Promise<unknown> {
+  const res = await fetch(`${env.UPSTASH_BASE_URL}${path}`, {
     method: "POST",
     headers: {
       Authorization: env.UPSTASH_AUTH,
@@ -151,7 +198,7 @@ async function upstashCmd(env, path, body) {
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const text = await res.text();
-  if (!res.ok) throw new Error(`Upstash ${res.status}: ${text}`);
+  if (!res.ok) throw new Error(`Upstash ${res.status}: ${text.slice(0, 200)}`);
   try {
     return JSON.parse(text);
   } catch {
@@ -159,12 +206,13 @@ async function upstashCmd(env, path, body) {
   }
 }
 
-async function getExistingFeatures(env) {
-  const res = await fetch(`${env.UPSTASH_BASE}/json.get/mapEvent/$.features`, {
-    headers: { Authorization: env.UPSTASH_AUTH },
-  });
+async function getExistingFeatures(env: Env): Promise<Feature[]> {
+  const res = await fetch(
+    `${env.UPSTASH_BASE_URL}/json.get/mapEvent/$.features`,
+    { headers: { Authorization: env.UPSTASH_AUTH } }
+  );
   if (!res.ok) return [];
-  const body = await res.json();
+  const body = (await res.json()) as { result?: string };
   if (!body.result) return [];
   try {
     const parsed = JSON.parse(body.result);
@@ -174,32 +222,44 @@ async function getExistingFeatures(env) {
   }
 }
 
-async function selfHeal(env) {
+async function selfHeal(
+  env: Env
+): Promise<{ kept: number; dropped: number; migrated: number }> {
   const features = await getExistingFeatures(env);
   log("heal", `loaded ${features.length} feature(s)`);
-  let dropped = 0, migrated = 0;
-  const kept = [];
+
+  let dropped = 0;
+  let migrated = 0;
+  const kept: Feature[] = [];
+
   for (const f of features) {
     const c = f?.geometry?.coordinates;
     const loc = f?.properties?.location;
-    const okCoords = Array.isArray(c) && c.length === 2 &&
-      Number.isFinite(Number(c[0])) && Number.isFinite(Number(c[1]));
+    const okCoords =
+      Array.isArray(c) &&
+      c.length === 2 &&
+      Number.isFinite(Number(c[0])) &&
+      Number.isFinite(Number(c[1]));
     const okLoc = typeof loc === "string" && loc.trim().length > 0;
+
     if (!okCoords || !okLoc) {
       dropped++;
       continue;
     }
+
     const before = f.properties.references;
     const after = normalizeRefs(before);
     if (JSON.stringify(before) !== JSON.stringify(after)) migrated++;
     f.properties.references = after;
+
     kept.push(f);
   }
+
   if (dropped > 0 || migrated > 0) {
     await upstashCmd(env, "/json.set/mapEvent/$.features", kept);
     log(
       "heal",
-      `wrote back: kept=${kept.length} dropped=${dropped} migrated=${migrated}`,
+      `wrote back: kept=${kept.length} dropped=${dropped} migrated=${migrated}`
     );
   } else {
     log("heal", "nothing to heal");
@@ -208,51 +268,87 @@ async function selfHeal(env) {
 }
 
 // ---------------------------------------------------------------------------
-async function firecrawlSearch(env, query) {
+// Firecrawl v2 — Search
+// ---------------------------------------------------------------------------
+async function firecrawlSearch(
+  env: Env,
+  query: string
+): Promise<FirecrawlResult[]> {
   log("firecrawl", `search: ${query}`);
-  const res = await fetch("https://api.firecrawl.dev/v1/search", {
+
+  const res = await fetch("https://api.firecrawl.dev/v2/search", {
     method: "POST",
     headers: {
-      Authorization: `Bearer ${env.FIRECRAWL_KEY}`,
+      Authorization: `Bearer ${env.FIRECRAWL_API_KEY}`,
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ query, limit: 10, tbs: "qdr:d" }),
+    body: JSON.stringify({
+      query,
+      limit: 10,
+      tbs: "qdr:d",
+      // 可选：同时拿 news 结果可加 sources: ["web", "news"]
+      // 可选：只搜 web 时 data.web 有内容，其他为空数组
+      // sources: ["web"],
+    }),
   });
+
   const text = await res.text();
   if (!res.ok) {
     throw new Error(`Firecrawl search ${res.status}: ${text.slice(0, 300)}`);
   }
-  let json;
+
+  let json: { data?: { web?: FirecrawlResult[] } };
   try {
     json = JSON.parse(text);
   } catch {
     throw new Error(`Firecrawl non-JSON: ${text.slice(0, 300)}`);
   }
-  const raw = json.data || [];
-  const filtered = raw.filter((r) => isUsable(r.url));
+
+  // ⚠️ v2: 结果在 json.data.web，不是 json.data 数组
+  const raw: FirecrawlResult[] = json?.data?.web ?? [];
+  const filtered = raw.filter((r) => r?.url && isUsable(r.url));
+
   log("firecrawl", `got ${raw.length} item(s), usable ${filtered.length}`);
   return filtered;
 }
 
-async function firecrawlScrape(env, url) {
-  const res = await fetch("https://api.firecrawl.dev/v1/scrape", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${env.FIRECRAWL_KEY}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ url, formats: ["markdown"] }),
-  });
-  if (!res.ok) {
-    warn("firecrawl", `scrape ${res.status} for ${url}`);
+// ---------------------------------------------------------------------------
+// Firecrawl v2 — Scrape
+// ---------------------------------------------------------------------------
+async function firecrawlScrape(env: Env, url: string): Promise<string | null> {
+  try {
+    const res = await fetch("https://api.firecrawl.dev/v2/scrape", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.FIRECRAWL_API_KEY}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ url, formats: ["markdown"] }),
+    });
+
+    if (!res.ok) {
+      warn("firecrawl", `scrape ${res.status} for ${url}`);
+      return null;
+    }
+
+    const json = (await res.json()) as { data?: { markdown?: string } };
+    // v2 的 scrape 响应结构不变：data.markdown
+    return json?.data?.markdown ?? null;
+  } catch (e) {
+    warn(
+      "firecrawl",
+      `scrape threw for ${url}: ${e instanceof Error ? e.message : e}`
+    );
     return null;
   }
-  const json = await res.json();
-  return json?.data?.markdown ?? null;
 }
 
-async function scrapeSiblings(env, siblings, budget) {
-  const out = [];
+async function scrapeSiblings(
+  env: Env,
+  siblings: FirecrawlResult[],
+  budget: number
+): Promise<ScrapedDoc[]> {
+  const out: ScrapedDoc[] = [];
   for (const s of siblings) {
     if (out.length >= budget) break;
     const md = await firecrawlScrape(env, s.url);
@@ -265,12 +361,16 @@ async function scrapeSiblings(env, siblings, budget) {
 // ---------------------------------------------------------------------------
 // Groq
 // ---------------------------------------------------------------------------
-async function groqChat(env, tag, body) {
+async function groqChat(
+  env: Env,
+  tag: string,
+  body: unknown
+): Promise<string> {
   log("groq", `${tag}: sending`);
   const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
     method: "POST",
     headers: {
-      Authorization: `Bearer ${env.GROQ_KEY}`,
+      Authorization: `Bearer ${env.GROQ_API_KEY}`,
       "Content-Type": "application/json",
     },
     body: JSON.stringify(body),
@@ -278,12 +378,14 @@ async function groqChat(env, tag, body) {
   const text = await res.text();
   if (!res.ok) {
     warn("groq", `${tag}: HTTP ${res.status} — ${text.slice(0, 300)}`);
-    const err = new Error(`Groq ${tag} ${res.status}: ${text.slice(0, 300)}`);
+    const err: GroqError = new Error(
+      `Groq ${tag} ${res.status}: ${text.slice(0, 300)}`
+    );
     err.status = res.status;
     err.body = text;
     throw err;
   }
-  let json;
+  let json: { choices?: Array<{ message?: { content?: string } }> };
   try {
     json = JSON.parse(text);
   } catch {
@@ -295,11 +397,14 @@ async function groqChat(env, tag, body) {
   return content;
 }
 
-async function rankAnchor(env, candidates) {
-  // Rank only needs titles + snippets — tiny payload, no TPM risk
+async function rankAnchor(
+  env: Env,
+  candidates: FirecrawlResult[]
+): Promise<FirecrawlResult> {
   const list = candidates
-    .map((c, i) =>
-      `${i + 1}. ${clean(c.title)} — ${clean(c.description).slice(0, 140)}`
+    .map(
+      (c, i) =>
+        `${i + 1}. ${clean(c.title)} — ${clean(c.description).slice(0, 140)}`
     )
     .join("\n");
 
@@ -336,29 +441,38 @@ Return JSON only: {"index": <1-based number>, "reason": "<short>"}`,
       { role: "user", content: `Candidates:\n\n${list}` },
     ],
   });
-  const parsed = JSON.parse(content);
+
+  const parsed = JSON.parse(content) as { index?: number; reason?: string };
   const idx =
     Math.max(1, Math.min(candidates.length, Number(parsed.index) || 1)) - 1;
   return candidates[idx];
 }
 
 // ---------------------------------------------------------------------------
-// Corpus builder — hard char budget so we never exceed Groq TPM
+// Corpus builder
 // ---------------------------------------------------------------------------
-function buildCorpus(docs, totalBudget = TOTAL_CHARS, perDoc = PER_DOC_CHARS) {
+function buildCorpus(
+  docs: ScrapedDoc[],
+  totalBudget = TOTAL_CHARS,
+  perDoc = PER_DOC_CHARS
+): string {
   let remaining = totalBudget;
-  const parts = [];
+  const parts: string[] = [];
   for (let i = 0; i < docs.length; i++) {
     if (remaining <= 200) break;
     const sliceLen = Math.min(perDoc, remaining);
     const sliced = docs[i].markdown.slice(0, sliceLen);
     parts.push(`--- SOURCE ${i + 1}: ${docs[i].url} ---\n${sliced}`);
-    remaining -= sliceLen + 60; // approximate header overhead
+    remaining -= sliceLen + 60;
   }
   return parts.join("\n\n");
 }
 
-async function extractOnce(env, anchorTitle, corpus) {
+async function extractOnce(
+  env: Env,
+  anchorTitle: string,
+  corpus: string
+): Promise<ExtractedFields> {
   const content = await groqChat(env, "extract", {
     model: "openai/gpt-oss-120b",
     response_format: {
@@ -372,7 +486,7 @@ async function extractOnce(env, anchorTitle, corpus) {
           required: ["title", "crime", "location", "paragraph", "references"],
           properties: {
             title: { type: "string" },
-            crime: { type: "string", enum: CRIME_ENUM },
+            crime: { type: "string", enum: [...CRIME_ENUM] },
             location: { type: "string" },
             paragraph: { type: "string" },
             references: { type: "array", items: { type: "string" } },
@@ -383,8 +497,7 @@ async function extractOnce(env, anchorTitle, corpus) {
     messages: [
       {
         role: "system",
-        content:
-          `You extract a single Indonesian foreign-affairs news record from multiple scraped sources.
+        content: `You extract a single Indonesian foreign-affairs news record from multiple scraped sources.
 
 "crime" — choose from the enum:
 - "Pencurian" for theft/robbery of state assets
@@ -406,10 +519,14 @@ NEVER return empty. NEVER invent a place not implied by the text.
       { role: "user", content: `Anchor title: ${anchorTitle}\n\n${corpus}` },
     ],
   });
-  return JSON.parse(content);
+  return JSON.parse(content) as ExtractedFields;
 }
 
-async function extract(env, anchorTitle, docs) {
+async function extract(
+  env: Env,
+  anchorTitle: string,
+  docs: ScrapedDoc[]
+): Promise<ExtractedFields> {
   let budget = TOTAL_CHARS;
   for (let attempt = 1; attempt <= 3; attempt++) {
     const corpus = buildCorpus(docs, budget);
@@ -420,9 +537,12 @@ async function extract(env, anchorTitle, docs) {
       fields.references = normalizeRefs(fields.references);
       return fields;
     } catch (e) {
-      const isOverflow = e.status === 413 ||
-        (e.body && e.body.includes("rate_limit_exceeded") &&
-          e.body.includes("tokens"));
+      const err = e as GroqError;
+      const isOverflow =
+        err.status === 413 ||
+        (err.body != null &&
+          err.body.includes("rate_limit_exceeded") &&
+          err.body.includes("tokens"));
       if (isOverflow && budget > MIN_TOTAL_CHARS) {
         budget = Math.floor(budget * 0.55);
         warn("extract", `overflow — retrying with budget ${budget}`);
@@ -438,45 +558,54 @@ async function extract(env, anchorTitle, docs) {
 // ---------------------------------------------------------------------------
 // Geocode
 // ---------------------------------------------------------------------------
-function localLookup(place) {
-  const key = clean(place).toLowerCase()
+function localLookup(place: string): [number, number] | null {
+  const key = clean(place)
+    .toLowerCase()
     .replace(/,\s*indonesia$/i, "")
     .replace(/,\s*(west|east|central|north|south)\s+java$/i, "")
-    .replace(/,\s*bali$/i, "").replace(/,\s*papua$/i, "")
-    .replace(/,\s*kepulauan\s+riau$/i, "").trim();
+    .replace(/,\s*bali$/i, "")
+    .replace(/,\s*papua$/i, "")
+    .replace(/,\s*kepulauan\s+riau$/i, "")
+    .trim();
   if (LOCAL_COORDS[key]) return LOCAL_COORDS[key];
   const first = key.split(",")[0].trim();
   if (LOCAL_COORDS[first]) return LOCAL_COORDS[first];
   return null;
 }
 
-async function geocodeOpenMeteo(place) {
-  const url = `https://geocoding-api.open-meteo.com/v1/search?name=${
-    encodeURIComponent(place)
-  }&count=1&language=en&format=json`;
+async function geocodeOpenMeteo(
+  place: string
+): Promise<{ lat: number; lng: number } | null> {
+  const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(
+    place
+  )}&count=1&language=en&format=json`;
   try {
     const res = await fetch(url);
     if (!res.ok) return null;
-    const json = await res.json();
+    const json = (await res.json()) as {
+      results?: Array<{ latitude?: number; longitude?: number }>;
+    };
     if (!json?.results?.length) return null;
     const r = json.results[0];
     if (!Number.isFinite(r.latitude) || !Number.isFinite(r.longitude)) {
       return null;
     }
-    return { lat: r.latitude, lng: r.longitude };
+    return { lat: r.latitude as number, lng: r.longitude as number };
   } catch {
     return null;
   }
 }
 
-async function geocode(place) {
+async function geocode(
+  place: string
+): Promise<{ lat: number; lng: number } | null> {
   if (!place) return null;
   const cleaned = clean(place);
   log("geocode", `resolving "${cleaned}"`);
 
   const local = localLookup(cleaned);
   if (local) {
-    log("geocode", `local hit`);
+    log("geocode", "local hit");
     return { lat: local[0], lng: local[1] };
   }
 
@@ -491,7 +620,7 @@ async function geocode(place) {
     await sleep(300);
     g = await geocodeOpenMeteo(simplified);
     if (g) {
-      log("geocode", `open-meteo simplified`);
+      log("geocode", "open-meteo simplified");
       return g;
     }
   }
@@ -499,15 +628,21 @@ async function geocode(place) {
 }
 
 // ---------------------------------------------------------------------------
-export default async function handler() {
-  log("boot", "handler start");
+// Public entry
+// ---------------------------------------------------------------------------
+export async function runIndoGlobal(env: Env): Promise<void> {
+  log("boot", "runIndoGlobal start");
 
-  const { env, missing } = getEnv();
+  const missing = [
+    !env.FIRECRAWL_API_KEY && "FIRECRAWL_API_KEY",
+    !env.GROQ_API_KEY && "GROQ_API_KEY",
+    !env.UPSTASH_BASE_URL && "UPSTASH_BASE_URL",
+    !env.UPSTASH_AUTH && "UPSTASH_AUTH",
+  ].filter((x): x is string => Boolean(x));
+
   if (missing.length) {
-    return new Response(
-      JSON.stringify({ success: false, reason: "missing_env", missing }),
-      { status: 500, headers: { "Content-Type": "application/json" } },
-    );
+    warn("boot", `missing env: ${missing.join(", ")}`);
+    throw new Error(`Missing env vars: ${missing.join(", ")}`);
   }
 
   try {
@@ -516,22 +651,21 @@ export default async function handler() {
 
     const candidates = await firecrawlSearch(env, SIGNIFICANCE_QUERY);
     if (candidates.length === 0) {
-      return new Response(
-        JSON.stringify({
-          success: false,
-          reason: "no_candidates",
-          healed: heal,
-        }),
-        { headers: { "Content-Type": "application/json" } },
-      );
+      warn("main", "no candidates — skipping");
+      return;
     }
 
     const anchor = await rankAnchor(env, candidates);
     log("main", `anchor: ${anchor.title}`);
 
     const existing = await getExistingFeatures(env);
-    const words = (s) =>
-      new Set(clean(s).toLowerCase().split(/\W+/).filter((w) => w.length > 3));
+    const words = (s: unknown): Set<string> =>
+      new Set(
+        clean(s)
+          .toLowerCase()
+          .split(/\W+/)
+          .filter((w) => w.length > 3)
+      );
     const a = words(anchor.title);
     const dup = existing.some((f) => {
       const t = f?.properties?.title;
@@ -542,38 +676,28 @@ export default async function handler() {
       return hit / Math.max(1, a.size) > 0.6;
     });
     if (dup) {
-      return new Response(
-        JSON.stringify({
-          success: false,
-          reason: "duplicate",
-          anchor: anchor.title,
-          healed: heal,
-        }),
-        { headers: { "Content-Type": "application/json" } },
-      );
+      warn("main", `duplicate anchor — skipping: ${anchor.title}`);
+      return;
     }
 
-    const siblings = (await firecrawlSearch(env, anchor.title))
-      .filter((s) => s.url !== anchor.url);
+    const siblings = (await firecrawlSearch(env, anchor.title)).filter(
+      (s) => s.url !== anchor.url
+    );
     if (siblings.length === 0) {
-      return new Response(
-        JSON.stringify({ success: false, reason: "no_siblings", healed: heal }),
-        { headers: { "Content-Type": "application/json" } },
-      );
+      warn("main", "no siblings — skipping");
+      return;
     }
 
     const docs = await scrapeSiblings(env, siblings, DAILY_SCRAPE_BUDGET);
     if (docs.length === 0) {
-      return new Response(
-        JSON.stringify({ success: false, reason: "no_docs", healed: heal }),
-        { headers: { "Content-Type": "application/json" } },
-      );
+      warn("main", "no docs — skipping");
+      return;
     }
 
     const fields = await extract(env, anchor.title, docs);
     log(
       "main",
-      `extracted location="${fields.location}" crime="${fields.crime}"`,
+      `extracted location="${fields.location}" crime="${fields.crime}"`
     );
 
     let geo = await geocode(clean(fields.location));
@@ -583,7 +707,7 @@ export default async function handler() {
       fields.location = DEFAULT_LOCATION;
     }
 
-    const feature = {
+    const feature: Feature = {
       type: "Feature",
       properties: {
         crime: fields.crime,
@@ -600,36 +724,9 @@ export default async function handler() {
 
     await upstashCmd(env, "/json.arrappend/mapEvent/$.features", feature);
     log("main", "stored");
-
-    return new Response(
-      JSON.stringify(
-        {
-          success: true,
-          anchor: anchor.title,
-          scraped: docs.length,
-          feature,
-          healed: heal,
-        },
-        null,
-        2,
-      ),
-      { headers: { "Content-Type": "application/json" } },
-    );
   } catch (err) {
-    warn("fatal", `${err.name}: ${err.message}`);
-    return new Response(
-      JSON.stringify(
-        {
-          success: false,
-          reason: "exception",
-          name: err.name,
-          message: err.message,
-          stack: (err.stack ?? "").split("\n").slice(0, 5),
-        },
-        null,
-        2,
-      ),
-      { status: 500, headers: { "Content-Type": "application/json" } },
-    );
+    const e = err instanceof Error ? err : new Error(String(err));
+    warn("fatal", `${e.name}: ${e.message}`);
+    throw e;
   }
 }
