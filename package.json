@@ -1,8 +1,27 @@
 {
-  "name": "my-functions",
+  "name": "events",
+  "version": "1.0.0",
+  "private": true,
   "type": "module",
+  "description": "Cloudflare Worker for scheduled news-event ingestion: scrapes, translates, and stores events across Turso and Upstash.",
+  "scripts": {
+    "dev": "wrangler dev",
+    "dev:scheduled": "wrangler dev --test-scheduled",
+    "deploy": "wrangler deploy",
+    "tail": "wrangler tail events",
+    "typecheck": "tsc --noEmit",
+    "check": "npm run typecheck",
+    "logs": "wrangler tail events --format pretty"
+  },
   "dependencies": {
-    "linkedom": "^0.18.0",
-    "puppeteer-core": "^24.0.0"
+    "linkedom": "^0.18.9"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20241205.0",
+    "typescript": "^5.7.2",
+    "wrangler": "^3.95.0"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }
