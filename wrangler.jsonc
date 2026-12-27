@@ -1,0 +1,21 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "events",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-12-06",
+  "workers_dev": true,
+  "observability": {
+    "enabled": true
+  },
+  "triggers": {
+    "crons": [
+      "0 0 1 * *",    // Common       — day 1, 00:00 UTC
+      "15 17 * * *",  // IraWar       — 00:15 WIB (prev day UTC)
+      "15 20 * * *",  // Easa         — 03:15 WIB (prev day UTC)
+      "15 5 * * *",   // RusWar       — 12:15 WIB
+      "15 8 * * *",   // UKMTO        — 15:15 WIB
+      "15 11 * * *",  // IndoDomestic — 18:15 WIB
+      "15 14 * * *"   // IndoGlobal   — 21:15 WIB
+    ]
+  }
+}
