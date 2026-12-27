@@ -1,47 +1,17 @@
-// iranwarmap-sync.ts
+// src/jobs/ira-war.ts
 // Fetch iranwarmap.com -> parse initialEvents -> dedupe -> translate (cached) -> Turso.
-// Chunked so a large feed doesn't hit Val Town's 60s timeout.
-//
-// Shape of the run: ONE fetch of the page, then a strict sequential queue
-// over the pending events — item[0] fully finishes (cache read, translate,
-// upsert, jitter) before item[1] starts. No item ever overlaps another.
-//
-// Bot-mitigation notes:
-//   * Full Chrome 138 / Win10 header set. Missing sec-ch-ua / Sec-Fetch-*
-//     is the loudest "script pretending to be a browser" tell.
-//   * Cookie jar. Deno fetch() does not persist cookies between calls;
-//     a real browser does. Keep them.
-//   * Cron stagger: 0-4s of random delay before the first request so we
-//     don't hit the site at exactly :00 / :15 / :30 / :45 every time.
-//   * browserFetch(): retry + backoff on 403/429/503, honouring Retry-After.
-//   * Turso-backed translation cache. Identical English strings are
-//     translated at most once, ever. Biggest single reduction in outbound
-//     API volume.
-//   * Small jitter between events so the request cadence has natural
-//     variance instead of looking like a metronome.
-//
-// Sequential-only notes:
-//   * No Promise.race, no Promise.all, no fire-and-forget timers.
-//   * translateToId() is awaited directly; translate.js time-boxes each
-//     network request internally via AbortController, so the caller does
-//     not need a second deadline.
-//   * ensureTable() issues its two CREATE TABLE statements as two separate
-//     awaited Turso requests, not one batched pipeline.
 
-import { translateToId, TRANSLATE_WORST_CASE_MS } from "./utils/translate.js";
+import type { Env } from "../env.d";
+import {
+  makeTranslateToId,
+  TRANSLATE_WORST_CASE_MS,
+} from "./utils/translate";
 
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
-const TURSO_URL = Deno.env.get("TURSO_URL");
-const TURSO_AUTH_TOKEN = Deno.env.get("TURSO_AUTH_TOKEN");
-
 const TARGET_URL = "https://iranwarmap.com";
 
-// Full Chrome 138 on Windows 10. sec-ch-ua and Sec-Fetch-* are the headers
-// whose absence most often marks a request as scripted.
-// Deliberately NOT setting Accept-Encoding: Deno adds it and decompresses
-// for us; setting it manually disables auto-decompress.
 const BROWSER_HEADERS: Record<string, string> = {
   "User-Agent":
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
@@ -67,10 +37,9 @@ const RUN_BUDGET_MS = 300_000;
 const HEADROOM_MS = 8_000;
 const FETCH_TIMEOUT_MS = 20_000;
 
-// Documented for readers: worst-case single-item translation latency.
-// Not used as a caller-side deadline — translate.js enforces its own.
 const _PER_ITEM_WORST_CASE_MS = TRANSLATE_WORST_CASE_MS;
 
+// Run-scoped timer. Reset at the top of runIraWar.
 let START = Date.now();
 const elapsed = () => Date.now() - START;
 const timeLeft = () => RUN_BUDGET_MS - elapsed();
@@ -80,14 +49,44 @@ const jitter = (min: number, max: number) =>
   min + Math.floor(Math.random() * (max - min + 1));
 
 // ---------------------------------------------------------------------------
-// Cookie jar
+// Types
+// ---------------------------------------------------------------------------
+interface TranslationCache {
+  get(key: string): Promise<string | null>;
+  set(key: string, value: string): Promise<void>;
+}
+
+interface RawEvent {
+  id?: string;
+  title?: string;
+  type?: string;
+  locationName?: string;
+  timestamp?: string;
+  lng?: number;
+  lat?: number;
+  sourceUrl?: string;
+}
+
+interface MappedEvent {
+  id: string;
+  title: string | null;
+  status: string;
+  location: string | null;
+  date: string | null;
+  longitude: number | null;
+  latitude: number | null;
+  athumbnail: null;
+  reference: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Cookie jar (per-invocation, not persisted across invocations)
 // ---------------------------------------------------------------------------
 const cookieJar = new Map<string, string>();
 
-function absorbCookies(res: Response) {
-  const list =
-    (res.headers as unknown as { getSetCookie?: () => string[] })
-      .getSetCookie?.() ?? [];
+function absorbCookies(res: Response): void {
+  const headers = res.headers as Headers & { getSetCookie?: () => string[] };
+  const list = headers.getSetCookie?.() ?? [];
   for (const raw of list) {
     const [pair] = String(raw).split(";");
     const eq = pair.indexOf("=");
@@ -103,13 +102,12 @@ function cookieHeader(): string | undefined {
 }
 
 // ---------------------------------------------------------------------------
-// browserFetch: headers + cookies + retry/backoff on 403/429/503.
-// Retries are sequential: sleep, then try again.
+// browserFetch
 // ---------------------------------------------------------------------------
 async function browserFetch(
   url: string,
   init: RequestInit = {},
-  attempts = 3,
+  attempts = 3
 ): Promise<Response> {
   const headers: Record<string, string> = {
     ...BROWSER_HEADERS,
@@ -129,7 +127,7 @@ async function browserFetch(
         const waitMs = ra > 0 ? ra * 1000 : jitter(2000, 4000) * (attempt + 1);
         console.warn(
           `[fetch] HTTP ${res.status} (attempt ${attempt + 1}/${attempts}); ` +
-            `retry in ${waitMs}ms`,
+            `retry in ${waitMs}ms`
         );
         await sleep(waitMs);
         continue;
@@ -140,7 +138,7 @@ async function browserFetch(
       const waitMs = jitter(800, 1800) * (attempt + 1);
       console.warn(
         `[fetch] network error (attempt ${attempt + 1}/${attempts}): ` +
-          `${(e as Error).message}; retry in ${waitMs}ms`,
+          `${(e as Error).message}; retry in ${waitMs}ms`
       );
       await sleep(waitMs);
     }
@@ -150,22 +148,33 @@ async function browserFetch(
 }
 
 // ---------------------------------------------------------------------------
-// Turso pipeline helpers
+// Turso helpers
 // ---------------------------------------------------------------------------
-function typedArg(value: unknown) {
+type TypedValue =
+  | { type: "null"; value: null }
+  | { type: "integer"; value: string }
+  | { type: "float"; value: number }
+  | { type: "text"; value: string };
+
+function typedArg(value: unknown): TypedValue {
   if (value === null || value === undefined) {
     return { type: "null", value: null };
   }
   if (typeof value === "number") {
     return Number.isInteger(value)
-      ? { type: "integer", value: String(value) }
+      ? { type: "integer", value: String(value) } // preserves your original behavior
       : { type: "float", value };
   }
   return { type: "text", value: String(value) };
 }
 
-async function tursoPipeline(stmts: Array<{ sql: string; args?: unknown[] }>) {
-  const base = TURSO_URL!.replace(/\/+$/, "");
+async function tursoPipeline(
+  env: Env,
+  stmts: Array<{ sql: string; args?: unknown[] }>
+): Promise<{
+  results?: Array<{ type: string; response?: any; error?: { message?: string } }>;
+}> {
+  const base = env.TURSO_URL.replace(/\/+$/, "");
   const requests = [
     ...stmts.map(({ sql, args }) => ({
       type: "execute",
@@ -177,7 +186,7 @@ async function tursoPipeline(stmts: Array<{ sql: string; args?: unknown[] }>) {
   const res = await fetch(`${base}/v2/pipeline`, {
     method: "POST",
     headers: {
-      Authorization: `Bearer ${TURSO_AUTH_TOKEN}`,
+      Authorization: `Bearer ${env.TURSO_AUTH_TOKEN}`,
       "Content-Type": "application/json",
     },
     body: JSON.stringify({ requests }),
@@ -185,15 +194,14 @@ async function tursoPipeline(stmts: Array<{ sql: string; args?: unknown[] }>) {
   if (!res.ok) {
     throw new Error(`Turso HTTP ${res.status}: ${await res.text()}`);
   }
-    const data = await res.json();
-  const bad = data.results.find((r) => r.type === "error");
-  if (bad) throw new Error("Turso SQL: " + bad.error.message);
+  const data = await res.json();
+  const bad = data?.results?.find((r: any) => r.type === "error");
+  if (bad) throw new Error("Turso SQL: " + (bad.error?.message ?? "unknown"));
   return data;
 }
 
-// Two separate, awaited CREATE TABLE calls — no batching.
-async function ensureTable() {
-  await tursoPipeline([
+async function ensureTable(env: Env): Promise<void> {
+  await tursoPipeline(env, [
     {
       sql: `CREATE TABLE IF NOT EXISTS warfare_events (
               id          TEXT PRIMARY KEY,
@@ -208,7 +216,7 @@ async function ensureTable() {
             )`,
     },
   ]);
-  await tursoPipeline([
+  await tursoPipeline(env, [
     {
       sql: `CREATE TABLE IF NOT EXISTS translation_cache (
               en       TEXT PRIMARY KEY,
@@ -220,28 +228,28 @@ async function ensureTable() {
 }
 
 // ---------------------------------------------------------------------------
-// Translation cache (Turso-backed). get/set are each a single awaited
-// Turso request; no overlap with the translate call because translateToId
-// is awaited before any set is issued.
+// Translation cache factory — env-scoped
 // ---------------------------------------------------------------------------
-const translationCache = {
-  async get(key: string): Promise<string | null> {
-    const out = await tursoPipeline([
-      { sql: `SELECT id FROM translation_cache WHERE en = ?`, args: [key] },
-    ]);
-    const row = out?.results?.[0]?.response?.result?.rows?.[0];
-    return row?.[0]?.value ?? null;
-  },
-  async set(key: string, value: string): Promise<void> {
-    await tursoPipeline([
-      {
-        sql: `INSERT OR REPLACE INTO translation_cache (en, id, updated)
-              VALUES (?, ?, ?)`,
-        args: [key, value, Date.now()],
-      },
-    ]);
-  },
-};
+function makeTranslationCache(env: Env): TranslationCache {
+  return {
+    async get(key: string): Promise<string | null> {
+      const out = await tursoPipeline(env, [
+        { sql: `SELECT id FROM translation_cache WHERE en = ?`, args: [key] },
+      ]);
+      const row = out?.results?.[0]?.response?.result?.rows?.[0];
+      return row?.[0]?.value ?? null;
+    },
+    async set(key: string, value: string): Promise<void> {
+      await tursoPipeline(env, [
+        {
+          sql: `INSERT OR REPLACE INTO translation_cache (en, id, updated)
+                VALUES (?, ?, ?)`,
+          args: [key, value, Date.now()],
+        },
+      ]);
+    },
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Recategorization
@@ -251,10 +259,8 @@ const TYPE_MAP: Record<string, string> = {
   artillery_strike: "bomb-1",
   missile_launch: "bomb-1",
   naval_incident: "bomb-1",
-
   nuclear: "elect-1",
   sanctions: "elect-1",
-
   diplomatic: "speech-10",
   other: "phone-2",
   casualty_report: "dead-2",
@@ -266,13 +272,13 @@ const TYPE_MAP: Record<string, string> = {
   air_defense: "aa-2",
 };
 
-const recategorize = (type: string) => TYPE_MAP[type] ?? "phone-2";
+const recategorize = (type: string | undefined): string =>
+  TYPE_MAP[type ?? ""] ?? "phone-2";
 
 // ---------------------------------------------------------------------------
-// STEP 1 - fetch the page (once)
+// Step 1 — fetch page
 // ---------------------------------------------------------------------------
 async function fetchMainHtml(): Promise<string> {
-  // Cron stagger: 0-4s random so the request doesn't land on a perfect tick.
   await sleep(jitter(0, 4000));
   console.log(`[1] GET ${TARGET_URL}`);
   const res = await browserFetch(TARGET_URL, {
@@ -282,19 +288,18 @@ async function fetchMainHtml(): Promise<string> {
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const html = await res.text();
   console.log(
-    `[1] got ${html.length} chars (${elapsed()}ms, ` +
-      `cookies=${cookieJar.size})`,
+    `[1] got ${html.length} chars (${elapsed()}ms, cookies=${cookieJar.size})`
   );
   return html;
 }
 
 // ---------------------------------------------------------------------------
-// STEP 2 - parse initialEvents from the Next.js RSC payload
+// Step 2 — parse initialEvents from the Next.js RSC payload
 // ---------------------------------------------------------------------------
-function extractInitialEvents(html: string): any[] {
+function extractInitialEvents(html: string): RawEvent[] {
   const re = /self\.__next_f\.push\(\[1,("(?:[^"\\]|\\.)*")\]\)/gs;
   let payload = "";
-  let m;
+  let m: RegExpExecArray | null;
   while ((m = re.exec(html)) !== null) {
     try {
       payload += JSON.parse(m[1]);
@@ -309,9 +314,9 @@ function extractInitialEvents(html: string): any[] {
   if (start === -1) throw new Error("initialEvents not found");
 
   const i = start + key.length;
-  let depth = 0,
-    inStr = false,
-    esc = false;
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
   for (let j = i; j < payload.length; j++) {
     const c = payload[j];
     if (inStr) {
@@ -324,7 +329,7 @@ function extractInitialEvents(html: string): any[] {
       else if (c === "]") {
         depth--;
         if (depth === 0) {
-          const arr = JSON.parse(payload.slice(i, j + 1));
+          const arr = JSON.parse(payload.slice(i, j + 1)) as RawEvent[];
           console.log(`[2] parsed ${arr.length} events (${elapsed()}ms)`);
           return arr;
         }
@@ -335,11 +340,11 @@ function extractInitialEvents(html: string): any[] {
 }
 
 // ---------------------------------------------------------------------------
-// STEP 3 - dedupe by id only (keep first occurrence)
+// Step 3 — dedupe by id
 // ---------------------------------------------------------------------------
-function dedupeById(rawEvents: any[]): any[] {
+function dedupeById(rawEvents: RawEvent[]): RawEvent[] {
   const seen = new Set<string>();
-  const out: any[] = [];
+  const out: RawEvent[] = [];
   for (const e of rawEvents) {
     if (!e?.id || seen.has(e.id)) continue;
     seen.add(e.id);
@@ -350,42 +355,50 @@ function dedupeById(rawEvents: any[]): any[] {
 }
 
 // ---------------------------------------------------------------------------
-// STEP 4 - ask Turso which of those ids already exist.
-// Chunks are looked up one at a time; no Promise.all over chunk queries.
+// Step 4 — filter already-stored IDs
 // ---------------------------------------------------------------------------
-async function filterAlreadyStored(rawEvents: any[]): Promise<any[]> {
+async function filterAlreadyStored(
+  env: Env,
+  rawEvents: RawEvent[]
+): Promise<RawEvent[]> {
   if (rawEvents.length === 0) return [];
 
   const CHUNK = 200;
   const known = new Set<string>();
 
   for (let i = 0; i < rawEvents.length; i += CHUNK) {
-    const ids = rawEvents.slice(i, i + CHUNK).map((e) => e.id);
+    const ids = rawEvents
+      .slice(i, i + CHUNK)
+      .map((e) => e.id)
+      .filter((x): x is string => typeof x === "string");
+    if (ids.length === 0) continue;
     const placeholders = ids.map(() => "?").join(",");
-    const out = await tursoPipeline([
+    const out = await tursoPipeline(env, [
       {
         sql: `SELECT id FROM warfare_events WHERE id IN (${placeholders})`,
         args: ids,
       },
     ]);
-    const rows = out?.results?.[0]?.response?.result?.rows || [];
-    for (const r of rows) if (r[0]?.value) known.add(r[0].value);
+    const rows = out?.results?.[0]?.response?.result?.rows ?? [];
+    for (const r of rows) if (r[0]?.value) known.add(String(r[0].value));
   }
 
-  const pending = rawEvents.filter((e) => !known.has(e.id));
+  const pending = rawEvents.filter(
+    (e) => e.id != null && !known.has(e.id)
+  );
   console.log(
     `[4] already stored: ${rawEvents.length - pending.length}, ` +
-      `pending (unparsed): ${pending.length} (${elapsed()}ms)`,
+      `pending (unparsed): ${pending.length} (${elapsed()}ms)`
   );
   return pending;
 }
 
 // ---------------------------------------------------------------------------
-// STEP 5 - map a raw event into the normalized record shape
+// Step 5 — normalize event shape
 // ---------------------------------------------------------------------------
-function mapEvent(e: any) {
+function mapEvent(e: RawEvent): MappedEvent {
   return {
-    id: e.id,
+    id: e.id ?? "",
     title: e.title ?? null,
     status: recategorize(e.type),
     location: e.locationName ?? null,
@@ -398,19 +411,14 @@ function mapEvent(e: any) {
 }
 
 // ---------------------------------------------------------------------------
-// STEP 6+7 - map, translate (cached), store one by one
-//
-// Fully sequential. For each item, in order:
-//   1. await cache probe (read-only, one Turso request)
-//   2. await translateToId (which internally awaits its own cache read,
-//      then its own provider request, then its own cache write)
-//   3. await upsert into warfare_events
-//   4. await jitter sleep (only when the item wasn't a cache hit)
-//
-// No Promise.race, no Promise.all, no fire-and-forget timers. If the item's
-// translation is slow, the loop simply waits.
+// Step 6+7 — translate (cached) and upsert, strictly sequential
 // ---------------------------------------------------------------------------
-async function translateAndStoreOneByOne(pendingRaw: any[]) {
+async function translateAndStoreOneByOne(
+  env: Env,
+  cache: TranslationCache,
+  translateToId: (text: string, cache: TranslationCache) => Promise<string>,
+  pendingRaw: RawEvent[]
+): Promise<{ saved: number; skipped: number; deferred: number; cacheHits: number }> {
   let saved = 0;
   let skipped = 0;
   let cacheHits = 0;
@@ -419,7 +427,7 @@ async function translateAndStoreOneByOne(pendingRaw: any[]) {
   for (; i < pendingRaw.length; i++) {
     if (timeLeft() < HEADROOM_MS) {
       console.warn(
-        `[6/7] time budget out at ${i}/${pendingRaw.length}; deferring rest`,
+        `[6/7] time budget out at ${i}/${pendingRaw.length}; deferring rest`
       );
       break;
     }
@@ -432,12 +440,9 @@ async function translateAndStoreOneByOne(pendingRaw: any[]) {
       continue;
     }
 
-    // Was this a cache hit? Visibility only — translateToId will do its
-    // own cache read internally. This probe is a single sequential Turso
-    // request that finishes before the translate call begins.
     let wasCached = false;
     try {
-      const probe = await translationCache.get(String(ev.title).trim());
+      const probe = await cache.get(String(ev.title).trim());
       wasCached = probe !== null;
     } catch {
       /* ignore — translateToId will re-attempt its own cache read */
@@ -445,13 +450,12 @@ async function translateAndStoreOneByOne(pendingRaw: any[]) {
 
     let translated: string;
     try {
-      // Single awaited call. translate.js time-boxes each network request
-      // internally, so no caller-side deadline is needed.
-      translated = await translateToId(ev.title, translationCache);
+      translated = await translateToId(ev.title, cache);
     } catch (err) {
       console.warn(
-        `[6/7] skip ${ev.id}: translate failed (${(err as Error).message}) | ` +
-          `title="${ev.title}"`,
+        `[6/7] skip ${ev.id}: translate failed (${
+          (err as Error).message
+        }) | title="${ev.title}"`
       );
       skipped++;
       continue;
@@ -459,7 +463,7 @@ async function translateAndStoreOneByOne(pendingRaw: any[]) {
 
     if (!translated || !String(translated).trim()) {
       console.warn(
-        `[6/7] skip ${ev.id}: empty translation | title="${ev.title}"`,
+        `[6/7] skip ${ev.id}: empty translation | title="${ev.title}"`
       );
       skipped++;
       continue;
@@ -467,7 +471,7 @@ async function translateAndStoreOneByOne(pendingRaw: any[]) {
     if (wasCached) cacheHits++;
 
     try {
-      await tursoPipeline([
+      await tursoPipeline(env, [
         {
           sql: `INSERT OR REPLACE INTO warfare_events
                   (id, title, status, location, date,
@@ -489,7 +493,7 @@ async function translateAndStoreOneByOne(pendingRaw: any[]) {
       saved++;
     } catch (err) {
       console.error(
-        `[6/7] upsert failed for ${ev.id}: ${(err as Error).message}`,
+        `[6/7] upsert failed for ${ev.id}: ${(err as Error).message}`
       );
       skipped++;
     }
@@ -497,13 +501,10 @@ async function translateAndStoreOneByOne(pendingRaw: any[]) {
     if ((i + 1) % 25 === 0) {
       console.log(
         `[6/7] processed ${i + 1}/${pendingRaw.length} ` +
-          `(cacheHits=${cacheHits}, ${elapsed()}ms)`,
+          `(cacheHits=${cacheHits}, ${elapsed()}ms)`
       );
     }
 
-    // Small jitter between events so the outbound cadence has variance.
-    // Skipped entirely when the item was a cache hit, so we don't waste
-    // budget being slow for no reason.
     if (!wasCached && i + 1 < pendingRaw.length) {
       await sleep(jitter(80, 260));
     }
@@ -511,7 +512,7 @@ async function translateAndStoreOneByOne(pendingRaw: any[]) {
 
   console.log(
     `[6/7] saved ${saved}, skipped ${skipped}, ` +
-      `deferred ${pendingRaw.length - i} (cacheHits=${cacheHits}, ${elapsed()}ms)`,
+      `deferred ${pendingRaw.length - i} (cacheHits=${cacheHits}, ${elapsed()}ms)`
   );
   return { saved, skipped, deferred: pendingRaw.length - i, cacheHits };
 }
@@ -519,52 +520,54 @@ async function translateAndStoreOneByOne(pendingRaw: any[]) {
 // ---------------------------------------------------------------------------
 // Main flow
 // ---------------------------------------------------------------------------
-async function run() {
-  await ensureTable();
+async function run(env: Env): Promise<void> {
+  await ensureTable(env);
 
   const html = await fetchMainHtml();
   const raw = extractInitialEvents(html);
   const dedupedIds = dedupeById(raw);
-  const pendingRaw = await filterAlreadyStored(dedupedIds);
+  const pendingRaw = await filterAlreadyStored(env, dedupedIds);
 
   if (pendingRaw.length === 0) {
     console.log(`[done] nothing new (${elapsed()}ms)`);
     return;
   }
 
+  const cache = makeTranslationCache(env);
+  const translateToId = makeTranslateToId(env);
+
   const { saved, skipped, deferred, cacheHits } =
-    await translateAndStoreOneByOne(pendingRaw);
+    await translateAndStoreOneByOne(env, cache, translateToId, pendingRaw);
 
   console.log(
     `[done] total=${dedupedIds.length} pending=${pendingRaw.length} ` +
       `saved=${saved} skipped=${skipped} deferred=${deferred} ` +
-      `cacheHits=${cacheHits} in ${elapsed()}ms`,
+      `cacheHits=${cacheHits} in ${elapsed()}ms`
   );
 
   if (saved === 0 && skipped > 0) {
     console.warn(
       `[warn] nothing saved but ${skipped} events were skipped this run — ` +
-        `translator or DB may be unhealthy`,
+        `translator or DB may be unhealthy`
     );
   }
 }
 
 // ---------------------------------------------------------------------------
-// Cron entrypoint (Val Town)
+// Public entry — called by src/index.ts (cron and /trigger)
 // ---------------------------------------------------------------------------
-export default async function () {
+export async function runIraWar(env: Env): Promise<void> {
   START = Date.now();
-  if (!TURSO_URL || !TURSO_AUTH_TOKEN) {
+
+  if (!env.TURSO_URL || !env.TURSO_AUTH_TOKEN) {
     throw new Error("Missing TURSO_URL / TURSO_AUTH_TOKEN env vars");
   }
+  // Firecrawl isn't used here — only Turso + translation key (checked
+  // inside makeTranslateToId).
   try {
-    await run();
+    await run(env);
   } catch (err) {
     console.error("Pipeline failed:", err);
     throw err;
   }
-}
-
-if (import.meta.main) {
-  await run();
 }
